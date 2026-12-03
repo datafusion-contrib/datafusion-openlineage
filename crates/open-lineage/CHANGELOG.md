@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/datafusion-contrib/datafusion-openlineage/compare/datafusion-openlineage-v0.0.13...datafusion-openlineage-v0.0.14) - 2026-12-03
+
+### Added
+
+- emit events for dataset-free queries (#25)
+
 ## [0.0.13](https://github.com/datafusion-contrib/datafusion-openlineage/compare/datafusion-openlineage-v0.0.12...datafusion-openlineage-v0.0.13) - 2026-11-25
 
 ### Added
