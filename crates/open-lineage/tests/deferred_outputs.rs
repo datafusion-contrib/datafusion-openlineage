@@ -258,24 +258,80 @@ async fn output_only_queries_emit_start_but_failure_never_resolves_or_reports_ou
 }
 
 #[tokio::test]
-async fn dataset_free_queries_remain_suppressed() {
-    let ctx = context();
-    let plan = ctx.state().create_logical_plan("SELECT 1").await.unwrap();
-    let transport = common::RecordingTransport::default();
-    let client = OpenLineageClient::new(Arc::new(transport.clone()));
-    assert!(
-        begin_lineage(
+async fn dataset_free_queries_begin_a_run() {
+    for sql in ["SELECT 42 AS answer", "VALUES (1)", "EXPLAIN SELECT 1"] {
+        let ctx = context();
+        let state = ctx.state();
+        let plan = state.create_logical_plan(sql).await.unwrap();
+        let transport = common::RecordingTransport::default();
+        let client = OpenLineageClient::new(Arc::new(transport.clone()));
+        let handle = begin_lineage(
             &client,
             &StaticContextProvider::default(),
             &common::config("test", true),
             &plan,
-            &ctx.state()
+            &state,
         )
-        .with_facets(&FacetRegistry::default())
         .start()
         .await
-        .is_none()
+        .unwrap_or_else(|| panic!("{sql} begins a run"));
+        let run_id = handle.run_id();
+        handle.complete().await;
+        client.shutdown().await;
+
+        let events = transport.events();
+        let types: Vec<_> = events.iter().map(|event| event.event_type).collect();
+        assert_eq!(
+            types,
+            [RunEventType::Start, RunEventType::Complete],
+            "{sql}"
+        );
+        for event in &events {
+            assert_eq!(event.run.run_id, run_id, "{sql}");
+            assert!(event.inputs.is_empty(), "{sql}");
+            assert!(event.outputs.is_empty(), "{sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn dataset_free_statements_and_metadata_reads_begin_no_run() {
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new().with_information_schema(true),
     );
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+    ctx.register_table(
+        "dst",
+        Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap()),
+    )
+    .unwrap();
+    let state = ctx.state();
+    let transport = common::RecordingTransport::default();
+    let client = OpenLineageClient::new(Arc::new(transport.clone()));
+    for sql in [
+        "SET datafusion.execution.batch_size = 1024",
+        "PREPARE answer AS SELECT 42",
+        "CREATE SCHEMA staging",
+        "DROP TABLE IF EXISTS missing",
+        "TRUNCATE dst",
+        "COPY (SELECT 1) TO 'unused.csv'",
+        "SHOW TABLES",
+        "DESCRIBE dst",
+        "SELECT table_name FROM information_schema.tables",
+        "EXPLAIN SELECT table_name FROM information_schema.tables",
+    ] {
+        let plan = state.create_logical_plan(sql).await.unwrap();
+        let handle = begin_lineage(
+            &client,
+            &StaticContextProvider::default(),
+            &common::config("test", true),
+            &plan,
+            &state,
+        )
+        .start()
+        .await;
+        assert!(handle.is_none(), "{sql} begins no run");
+    }
     client.shutdown().await;
     assert!(transport.events().is_empty());
 }

@@ -646,9 +646,16 @@ async fn extension_failures_do_not_fail_queries_or_leak_partial_facets() {
 #[tokio::test]
 async fn suppressed_queries_do_not_prepare_factories() {
     let calls = Arc::new(Calls::default());
-    let ctx = SessionContext::new()
-        .with_lineage(OpenLineage::builder().facet_factory(Arc::new(Probes(calls.clone()))));
-    ctx.sql("SELECT 1").await.unwrap().collect().await.unwrap();
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new().with_information_schema(true),
+    )
+    .with_lineage(OpenLineage::builder().facet_factory(Arc::new(Probes(calls.clone()))));
+    ctx.sql("SELECT table_name FROM information_schema.tables")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
     assert_eq!(calls.factories.load(Ordering::Relaxed), 0);
 }
 

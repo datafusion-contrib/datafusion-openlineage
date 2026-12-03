@@ -162,8 +162,13 @@ let handle = begin_lineage(client, context, config, plan, state)
 
 Constructing the builder does not emit anything. `start()` resolves inputs,
 prepares facet factories once, emits START without outputs, and returns an
-`Option<LineageHandle>`. Output-only queries still emit START; dataset-free
-queries and nested instrumented DDL bodies return `None`.
+`Option<LineageHandle>`. Output-only queries still emit START, and so do queries
+that read or write no dataset, such as `SELECT 42`: their events have no inputs
+or outputs. Nested instrumented DDL bodies return `None`. So do these statements
+when they touch no dataset: session statements and DDL (`SET`, `PREPARE`,
+`CREATE SCHEMA`, `DROP TABLE`), writes whose target is not extracted (`TRUNCATE`,
+`COPY ... TO`), and reads of DataFusion's metadata (`SHOW`, `DESCRIBE`,
+`information_schema`).
 
 After executing and consuming results or finishing the write, await
 `handle.complete()`. It resolves outputs from the providers'

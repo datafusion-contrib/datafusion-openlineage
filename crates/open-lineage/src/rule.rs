@@ -319,7 +319,7 @@ impl OpenLineageQueryPlanner {
         raw_sql: &str,
     ) -> Result<DataFrame> {
         let Some(mut handle) = self.begin_lineage(&plan, &ctx.state()).await else {
-            // No datasets touched — nothing to report; just run it.
+            // A statement that begins no run; just run it.
             return ctx.execute_logical_plan(plan).await;
         };
         // This path has the SQL in hand even when the context provider omitted it.
@@ -362,9 +362,9 @@ impl QueryPlanner for OpenLineageQueryPlanner {
         logical_plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Extract lineage, resolve context, and emit START — or, when the query
-        // touches no datasets, plan straight through without a marker so no events
-        // fire.
+        // Extract lineage, resolve context, and emit START — or, for a statement
+        // that begins no run (see `LineageBuilder::start`), plan straight through
+        // without a marker so no events fire.
         let Some(handle) = self.begin_lineage(logical_plan, session).await else {
             return self
                 .physical
@@ -532,8 +532,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn begin_lineage_returns_none_for_no_dataset_query() {
-        // A metadata-only statement touches no datasets -> no run, no START.
+    async fn begin_lineage_returns_none_for_session_statement() {
+        // A session statement is not a query and touches no datasets -> no run.
         let ctx_df = SessionContext::new();
         let plan = ctx_df
             .state()
@@ -548,12 +548,12 @@ mod tests {
         let handle = begin_lineage(&client, &ctx, &config, &plan, &ctx_df.state())
             .start()
             .await;
-        assert!(handle.is_none(), "no datasets -> no run begins");
+        assert!(handle.is_none(), "a session statement begins no run");
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             rec.events.lock().unwrap().is_empty(),
-            "no events for a no-dataset query"
+            "no events for a session statement"
         );
     }
 }
