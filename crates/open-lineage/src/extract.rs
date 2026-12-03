@@ -218,9 +218,8 @@ impl TreeNodeVisitor<'_> for LineageVisitor<'_> {
         match node {
             // Skip scans of the `information_schema` virtual catalog: it is
             // DataFusion's metadata surface, not a real dataset, so reporting it
-            // as a lineage input only adds noise. Treating these scans as
-            // non-inputs is also what lets the planner suppress pure-metadata
-            // queries (no inputs + no outputs => no events).
+            // as a lineage input only adds noise. Queries that read only
+            // metadata begin no run (see `LineageBuilder::start`).
             LogicalPlan::TableScan(scan) if is_information_schema(&scan.table_name) => {}
             LogicalPlan::TableScan(scan) => {
                 self.record_input(&scan.table_name, &scan.source);

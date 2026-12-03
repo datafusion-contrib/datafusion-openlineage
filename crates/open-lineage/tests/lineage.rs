@@ -312,6 +312,35 @@ async fn end_to_end_emits_start_and_complete() {
 }
 
 #[tokio::test]
+async fn dataset_free_query_emits_start_and_complete() {
+    let transport = RecordingTransport::default();
+    let client = OpenLineageClient::new(Arc::new(transport.clone()));
+    let state =
+        instrument_session_state_simple(SessionContext::new().state(), client.clone(), config());
+    let ctx = SessionContext::new_with_state(state);
+
+    ctx.sql("SELECT 42 AS answer")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    // The session holds a client clone; the drain ends once every clone is dropped.
+    drop(ctx);
+    client.shutdown().await;
+
+    let events = transport.events();
+    let types: Vec<RunEventType> = events.iter().map(|e| e.event_type).collect();
+    assert_eq!(types, [RunEventType::Start, RunEventType::Complete]);
+    assert_eq!(events[0].run.run_id, events[1].run.run_id);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.inputs.is_empty() && e.outputs.is_empty())
+    );
+}
+
+#[tokio::test]
 async fn complete_fires_only_after_execution() {
     let transport = RecordingTransport::default();
     let client = OpenLineageClient::new(Arc::new(transport.clone()));
@@ -1306,24 +1335,24 @@ async fn assert_child_rewrite_completes(inner: OkExec, replacement: OkExec) {
 // which the delegate-to-`execute_logical_plan` path does not carry for CTAS.
 // ---------------------------------------------------------------------------
 
-/// An instrumented context plus the transport recording its events. Setup DDL is
-/// run through plain `sql()` (no events) so only the statement under test is
-/// recorded.
-async fn instrumented_ctx() -> (SessionContext, RecordingTransport) {
+/// An instrumented context plus the transport recording its events. `setup` runs
+/// before instrumentation, in the same catalog, so only the statements under test
+/// are recorded.
+async fn instrumented_ctx(setup: &[&str]) -> (SessionContext, RecordingTransport) {
     let transport = RecordingTransport::default();
     let client = OpenLineageClient::new(Arc::new(transport.clone()));
     let base = SessionContext::new();
+    for sql in setup {
+        base.sql(sql).await.unwrap().collect().await.unwrap();
+    }
     let state = instrument_session_state_simple(base.state(), client, config());
     (SessionContext::new_with_state(state), transport)
 }
 
 #[tokio::test]
 async fn ctas_emits_start_and_complete_with_output() {
-    let (ctx, transport) = instrumented_ctx().await;
-    // Setup via plain sql(): no lineage events, so the recording is clean.
-    ctx.sql("CREATE TABLE src (a INT) AS VALUES (1), (2)")
-        .await
-        .unwrap();
+    // Setup runs before instrumentation, so the recording is clean.
+    let (ctx, transport) = instrumented_ctx(&["CREATE TABLE src (a INT) AS VALUES (1), (2)"]).await;
 
     // The statement under test, through the lineage-aware entry point.
     ctx.sql_with_lineage("CREATE TABLE dst AS SELECT a FROM src")
@@ -1384,10 +1413,8 @@ async fn ctas_emits_start_and_complete_with_output() {
 
 #[tokio::test]
 async fn ctas_emits_column_lineage() {
-    let (ctx, transport) = instrumented_ctx().await;
-    ctx.sql("CREATE TABLE src (a INT, b INT) AS VALUES (1, 2)")
-        .await
-        .unwrap();
+    let (ctx, transport) =
+        instrumented_ctx(&["CREATE TABLE src (a INT, b INT) AS VALUES (1, 2)"]).await;
 
     ctx.sql_with_lineage("CREATE TABLE dst AS SELECT a, a + b AS s FROM src")
         .await
@@ -1409,10 +1436,7 @@ async fn ctas_emits_column_lineage() {
 
 #[tokio::test]
 async fn create_view_emits_output() {
-    let (ctx, transport) = instrumented_ctx().await;
-    ctx.sql("CREATE TABLE src (a INT) AS VALUES (1)")
-        .await
-        .unwrap();
+    let (ctx, transport) = instrumented_ctx(&["CREATE TABLE src (a INT) AS VALUES (1)"]).await;
 
     // CREATE VIEW is registered without ever being planned, so plain sql() emits
     // nothing; sql_with_lineage extracts from the full plan and emits the view as
@@ -1461,11 +1485,9 @@ async fn create_view_emits_output() {
 
 #[tokio::test]
 async fn ctas_failure_emits_fail() {
-    let (ctx, transport) = instrumented_ctx().await;
     // A zero row makes the divide fail at execution time.
-    ctx.sql("CREATE TABLE src (a INT) AS VALUES (1), (2), (0)")
-        .await
-        .unwrap();
+    let (ctx, transport) =
+        instrumented_ctx(&["CREATE TABLE src (a INT) AS VALUES (1), (2), (0)"]).await;
 
     let result = ctx
         .sql_with_lineage("CREATE TABLE dst AS SELECT 10 / a AS r FROM src")
@@ -1500,13 +1522,11 @@ async fn ctas_failure_emits_fail() {
 
 #[tokio::test]
 async fn non_ddl_sql_through_with_lineage_matches_planner_path() {
-    let (ctx, transport) = instrumented_ctx().await;
-    ctx.sql("CREATE TABLE src (a INT) AS VALUES (1), (2), (3)")
-        .await
-        .unwrap();
-    ctx.sql("CREATE TABLE dst (a INT) AS VALUES (0)")
-        .await
-        .unwrap();
+    let (ctx, transport) = instrumented_ctx(&[
+        "CREATE TABLE src (a INT) AS VALUES (1), (2), (3)",
+        "CREATE TABLE dst (a INT) AS VALUES (0)",
+    ])
+    .await;
 
     // A plain SELECT and an INSERT routed through sql_with_lineage take the
     // delegate path; the normal planner produces the lineage, with no duplicate

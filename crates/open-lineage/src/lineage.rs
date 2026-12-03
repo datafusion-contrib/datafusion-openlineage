@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 
 use datafusion::catalog::Session;
 use datafusion::common::Result;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::PhysicalPlanner;
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use crate::builder::event_template;
 use crate::extract::extract_with_names;
 use crate::facet::{PreparedFacets, QueryContext};
-use crate::resolver::DatasetNames;
+use crate::resolver::{DatasetNames, is_information_schema};
 use crate::{
     DatasetAccess, DatasetResolver, FacetRegistry, LineageContext, LineageContextProvider,
     OpenLineageClient, OpenLineageConfig, QueryLineage, RunEventType,
@@ -300,7 +301,11 @@ impl LineageBuilder<'_> {
 
     /// Resolve inputs, prepare facets once, and emit START without outputs.
     ///
-    /// Returns `None` for dataset-free queries and nested instrumented DDL bodies.
+    /// Queries that read or write no dataset, such as `SELECT 42`, still begin a
+    /// run. Returns `None` for nested instrumented DDL bodies and, when no dataset
+    /// is touched, for statements that are not queries (`SET`, `CREATE SCHEMA`,
+    /// `TRUNCATE`, ...) and reads of DataFusion's metadata (`SHOW`, `DESCRIBE`,
+    /// `information_schema`).
     /// Output-only queries still emit START. Factories see input identities and
     /// the original plan; dataset builders receive final output origins on COMPLETE.
     /// A manually managed host must await completion after executing and consuming
@@ -324,7 +329,7 @@ impl LineageBuilder<'_> {
             .resolve_access(plan, &resolvers, Some(DatasetAccess::Read))
             .await;
         let mut inputs = extract_with_names(plan, &names);
-        if inputs.inputs.is_empty() && inputs.outputs.is_empty() {
+        if !reports_run(plan, &inputs) {
             return None;
         }
         let has_outputs = !inputs.outputs.is_empty();
@@ -363,4 +368,42 @@ impl LineageBuilder<'_> {
             })),
         })
     }
+}
+
+/// Whether [`LineageBuilder::start`] begins a run for `plan`.
+///
+/// A plan that reads or writes a dataset always does. A query that touches no
+/// dataset, such as `SELECT 42` or `VALUES (1)`, also does: its run records that
+/// the job executed. Without a dataset, these plans begin no run:
+///
+/// - session and transaction statements (`SET`, `BEGIN`, `PREPARE`, ...) and DDL
+///   such as `CREATE SCHEMA` or `DROP TABLE`;
+/// - writes whose target is not extracted (`TRUNCATE`, `COPY ... TO`), which
+///   would otherwise report a write without its dataset;
+/// - reads of DataFusion's own metadata (`SHOW`, `DESCRIBE` and
+///   `information_schema`), which describe the session rather than data.
+fn reports_run(plan: &LogicalPlan, lineage: &QueryLineage) -> bool {
+    if !lineage.inputs.is_empty() || !lineage.outputs.is_empty() {
+        return true;
+    }
+    let is_query = !matches!(
+        plan,
+        LogicalPlan::Statement(_)
+            | LogicalPlan::Ddl(_)
+            | LogicalPlan::Dml(_)
+            | LogicalPlan::Copy(_)
+    );
+    is_query && !reads_metadata(plan)
+}
+
+/// Whether `plan` reads DataFusion's metadata, including under `EXPLAIN`.
+fn reads_metadata(plan: &LogicalPlan) -> bool {
+    plan.exists(|node| {
+        Ok(match node {
+            LogicalPlan::Show(_) => true,
+            LogicalPlan::TableScan(scan) => is_information_schema(&scan.table_name),
+            _ => false,
+        })
+    })
+    .expect("the metadata check is infallible")
 }
